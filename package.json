@@ -6,7 +6,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "test:pipeline": "tsx test-pipeline.ts"
+    "index": "tsx src/index-codebase.ts",
+    "ask": "tsx src/ask.ts"
   },
   "dependencies": {
     "@huggingface/inference": "^4.13.14",

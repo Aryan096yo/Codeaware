@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["test-pipeline.ts"]
+  "include": ["src/**/*", "sample/**/*"]
 }
