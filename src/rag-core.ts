@@ -3,10 +3,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Pinecone, type Index } from "@pinecone-database/pinecone";
 import { Embeddings } from "@langchain/core/embeddings";
+import { PineconeStore } from "@langchain/pinecone";
 import {
   RecursiveCharacterTextSplitter,
   type SupportedTextSplitterLanguage,
 } from "@langchain/textsplitters";
+import {
+  SystemMessage,
+  HumanMessage,
+  AIMessage,
+  type BaseMessage,
+} from "@langchain/core/messages";
 import { ChatGroq } from "@langchain/groq";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { StringOutputParser } from "@langchain/core/output_parsers";
@@ -22,6 +29,21 @@ export type CodeChunkMetadata = {
 export type RagPromptInput = {
   context: string;
   question: string;
+};
+
+export type ChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+export type CodebaseQueryResult = {
+  answer: string;
+  rewrittenQuery: string;
+  sources: Array<{
+    filePath: string;
+    startLine: number;
+    content: string;
+  }>;
 };
 
 export const SUPPORTED_EXTENSIONS = new Set([
@@ -148,10 +170,7 @@ Constraints:
 - For every technical claim, cite the exact file name, class/function name, and reference line numbers from the context.
 - If the context does not contain enough code to answer with 100% confidence, reply with exactly:
 The ingested repository context does not contain enough information to answer this question.
-- Do not invent imports, functions, APIs, files, or configurations that are not present in the context.
-
-Context:
-{context}`;
+- Do not invent imports, functions, APIs, files, or configurations that are not present in the context.`;
 
 export function requireEnv(name: string): string {
   const value = process.env[name];
@@ -315,7 +334,7 @@ export function buildGroundedGenerator(): Runnable<RagPromptInput, string> {
   const groqApiKey = requireEnv("GROQ_API_KEY");
 
   const prompt = ChatPromptTemplate.fromMessages([
-    ["system", GROUNDED_SYSTEM_PROMPT],
+    ["system", `${GROUNDED_SYSTEM_PROMPT}\n\nContext:\n{context}`],
     ["human", "{question}"],
   ]);
 
@@ -330,4 +349,132 @@ export function buildGroundedGenerator(): Runnable<RagPromptInput, string> {
     model,
     new StringOutputParser(),
   ]);
+}
+
+export async function rewriteQuestionWithHistory(
+  question: string,
+  history: ChatMessage[]
+): Promise<string> {
+  const groqApiKey = requireEnv("GROQ_API_KEY");
+  const model = new ChatGroq({
+    apiKey: groqApiKey,
+    model: "openai/gpt-oss-120b",
+    temperature: 0,
+  });
+
+  const historyText = history
+    .map((msg) => `${msg.role === "user" ? "User" : "Assistant"}: ${msg.content}`)
+    .join("\n\n");
+
+  const systemInstruction = `You are an expert search query refiner for a codebase search engine.
+Given the chat history and the user's latest follow-up question, rewrite the question into a clear, standalone search query that can be used for semantic code search.
+Rules:
+- Replace all pronouns and ambiguous references (e.g. "that function", "it", "that class", "the helper", "that method") with the exact specific names from the conversation history.
+- Keep the search query concise, direct, and focused on code symbols, file names, or technical concepts.
+- Do NOT answer the question.
+- Do NOT output explanations or preamble. Output ONLY the standalone search query.`;
+
+  const userPrompt = `Chat History:
+${historyText}
+
+Latest Question: ${question}
+
+Standalone Search Query:`;
+
+  const response = await model.invoke([
+    new SystemMessage(systemInstruction),
+    new HumanMessage(userPrompt),
+  ]);
+
+  const raw =
+    typeof response.content === "string"
+      ? response.content
+      : JSON.stringify(response.content);
+  return raw.trim().replace(/^["']|["']$/g, "");
+}
+
+export async function askCodebaseWithHistory({
+  question,
+  namespace,
+  history = [],
+}: {
+  question: string;
+  namespace: string;
+  history?: ChatMessage[];
+}): Promise<CodebaseQueryResult> {
+  let rewrittenQuery = question.trim();
+
+  // 1) If history is non-empty, rewrite question into a standalone search query
+  if (history.length > 0) {
+    try {
+      rewrittenQuery = await rewriteQuestionWithHistory(question, history);
+    } catch (err: unknown) {
+      console.warn("Query rewriting failed; falling back to raw question:", err);
+      rewrittenQuery = question.trim();
+    }
+  }
+
+  // 2) Connect to Pinecone and retrieve top relevant chunks
+  const { pineconeIndex, embeddings } = getPineconeContext();
+  const vectorStore = await PineconeStore.fromExistingIndex(embeddings, {
+    pineconeIndex,
+    namespace,
+  });
+
+  const docs = await vectorStore.similaritySearch(rewrittenQuery, 4);
+
+  const sources = docs.map((doc) => {
+    const filePath = filePathFromDoc(doc);
+    let startLine = typeof doc.metadata.startLine === "number" ? doc.metadata.startLine : 1;
+    if (typeof doc.metadata.startLine !== "number" && fs.existsSync(filePath)) {
+      try {
+        const rawCode = fs.readFileSync(filePath, "utf-8");
+        startLine = calculateStartLine(doc.pageContent, rawCode);
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      filePath,
+      startLine,
+      content: doc.pageContent,
+    };
+  });
+
+  // 3) Format context with line numbers
+  const context = formatRetrievedContext(docs);
+
+  // 4) Build chat prompt with system instructions, context, history, and question
+  const messages: BaseMessage[] = [
+    new SystemMessage(`${GROUNDED_SYSTEM_PROMPT}\n\nContext:\n${context}`),
+  ];
+
+  for (const msg of history) {
+    if (msg.role === "user") {
+      messages.push(new HumanMessage(msg.content));
+    } else {
+      messages.push(new AIMessage(msg.content));
+    }
+  }
+
+  messages.push(new HumanMessage(question));
+
+  const groqApiKey = requireEnv("GROQ_API_KEY");
+  const model = new ChatGroq({
+    apiKey: groqApiKey,
+    model: "openai/gpt-oss-120b",
+    temperature: 0.1,
+  });
+
+  const response = await model.invoke(messages);
+  const answer =
+    typeof response.content === "string"
+      ? response.content
+      : JSON.stringify(response.content);
+
+  return {
+    answer,
+    rewrittenQuery,
+    sources,
+  };
 }

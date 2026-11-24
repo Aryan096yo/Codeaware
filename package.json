@@ -7,7 +7,8 @@
   },
   "scripts": {
     "index": "tsx src/index-codebase.ts",
-    "ask": "tsx src/ask.ts"
+    "ask": "tsx src/ask.ts",
+    "chat": "tsx src/chat.ts"
   },
   "dependencies": {
     "@huggingface/inference": "^4.13.14",

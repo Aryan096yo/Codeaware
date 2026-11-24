@@ -54,6 +54,7 @@ async function indexDirectory(targetDirectory: string, namespace: string) {
 
   console.log(`Generated ${allDocs.length} chunk(s) from ${files.length} file(s).\n`);
 
+  // Clear the project namespace before uploading so re-indexing prevents duplicate vectors
   console.log(`3) Connecting to Pinecone and clearing namespace "${namespace}"...`);
   const { pineconeIndex, embeddings } = getPineconeContext();
   await clearNamespace(pineconeIndex, namespace);
