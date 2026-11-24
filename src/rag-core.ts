@@ -276,6 +276,99 @@ export async function clearNamespace(pineconeIndex: Index, namespace: string): P
   }
 }
 
+export type ProjectNamespaceInfo = {
+  name: string;
+  vectorCount: number;
+};
+
+export async function listProjectNamespaces(): Promise<ProjectNamespaceInfo[]> {
+  const { pineconeIndex } = getPineconeContext();
+  const stats = await pineconeIndex.describeIndexStats();
+  const namespaces: ProjectNamespaceInfo[] = [];
+
+  if (stats.namespaces) {
+    for (const [rawName, details] of Object.entries(stats.namespaces)) {
+      const name = rawName === "" ? "default" : rawName;
+      const count =
+        typeof details.recordCount === "number"
+          ? details.recordCount
+          : (details as { vectorCount?: number }).vectorCount ?? 0;
+      namespaces.push({ name, vectorCount: count });
+    }
+  }
+
+  namespaces.sort((a, b) => a.name.localeCompare(b.name));
+
+  if (!namespaces.some((ns) => ns.name === "default")) {
+    namespaces.unshift({ name: "default", vectorCount: 0 });
+  }
+
+  return namespaces;
+}
+
+export type IndexingResult = {
+  filesIndexed: number;
+  chunksIndexed: number;
+  namespace: string;
+};
+
+export async function indexCodebaseDirectory({
+  targetDir,
+  namespace = "default",
+}: {
+  targetDir: string;
+  namespace?: string;
+}): Promise<IndexingResult> {
+  const resolvedPath = path.resolve(targetDir);
+  if (!fs.existsSync(resolvedPath)) {
+    throw new Error(`Target directory does not exist: "${targetDir}". Please provide a valid path.`);
+  }
+
+  const files = getCodebaseFiles(resolvedPath);
+  if (files.length === 0) {
+    return {
+      filesIndexed: 0,
+      chunksIndexed: 0,
+      namespace,
+    };
+  }
+
+  const allDocs: DocumentInterface[] = [];
+  for (const filePath of files) {
+    const rawCode = fs.readFileSync(filePath, "utf-8");
+    const ext = path.extname(filePath).toLowerCase();
+    const { languageName } = getLanguageForExtension(ext);
+    const splitter = getSplitterForExtension(ext);
+
+    const rawDocs = await splitter.createDocuments([rawCode]);
+
+    for (const doc of rawDocs) {
+      const startLine = calculateStartLine(doc.pageContent, rawCode);
+      doc.metadata = {
+        filePath,
+        language: languageName,
+        startLine,
+      } satisfies CodeChunkMetadata;
+      allDocs.push(doc);
+    }
+  }
+
+  const { pineconeIndex, embeddings } = getPineconeContext();
+  await clearNamespace(pineconeIndex, namespace);
+
+  await PineconeStore.fromDocuments(allDocs, embeddings, {
+    pineconeIndex,
+    namespace,
+    maxConcurrency: 5,
+  });
+
+  return {
+    filesIndexed: files.length,
+    chunksIndexed: allDocs.length,
+    namespace,
+  };
+}
+
 export function filePathFromDoc(doc: DocumentInterface): string {
   return typeof doc.metadata.filePath === "string"
     ? doc.metadata.filePath

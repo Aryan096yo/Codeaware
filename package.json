@@ -8,7 +8,9 @@
   "scripts": {
     "index": "tsx src/index-codebase.ts",
     "ask": "tsx src/ask.ts",
-    "chat": "tsx src/chat.ts"
+    "chat": "tsx src/chat.ts",
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build"
   },
   "dependencies": {
     "@huggingface/inference": "^4.13.14",
