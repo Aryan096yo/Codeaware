@@ -1,11 +1,13 @@
 import "dotenv/config";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { PineconeStore } from "@langchain/pinecone";
-import { RecursiveCharacterTextSplitter } from "@langchain/textsplitters";
 import type { DocumentInterface } from "@langchain/core/documents";
 import {
   getPineconeContext,
-  getTypeScriptFiles,
+  getCodebaseFiles,
+  getLanguageForExtension,
+  getSplitterForExtension,
   calculateStartLine,
   parseCliArgs,
   clearNamespace,
@@ -19,39 +21,38 @@ async function indexDirectory(targetDirectory: string, namespace: string) {
     throw new Error(`Target directory does not exist: "${targetDirectory}". Please provide a valid path.`);
   }
 
-  console.log("1) Scanning for TypeScript files...");
-  const tsFiles = getTypeScriptFiles(targetDirectory);
+  console.log("1) Scanning for codebase files...");
+  const files = getCodebaseFiles(targetDirectory);
 
-  if (tsFiles.length === 0) {
-    console.log(`No TypeScript (.ts / .tsx) files found in "${targetDirectory}". Exiting.`);
+  if (files.length === 0) {
+    console.log(`No supported codebase files found in "${targetDirectory}". Exiting.`);
     return;
   }
-  console.log(`Found ${tsFiles.length} file(s).`);
+  console.log(`Found ${files.length} file(s).`);
 
-  console.log("2) Chunking files...");
-  const splitter = RecursiveCharacterTextSplitter.fromLanguage("js", {
-    chunkSize: 500,
-    chunkOverlap: 50,
-  });
-
+  console.log("2) Chunking files with language-specific splitters...");
   const allDocs: DocumentInterface[] = [];
 
-  for (const filePath of tsFiles) {
+  for (const filePath of files) {
     const rawCode = fs.readFileSync(filePath, "utf-8");
+    const ext = path.extname(filePath).toLowerCase();
+    const { languageName } = getLanguageForExtension(ext);
+    const splitter = getSplitterForExtension(ext);
+
     const rawDocs = await splitter.createDocuments([rawCode]);
 
     for (const doc of rawDocs) {
       const startLine = calculateStartLine(doc.pageContent, rawCode);
       doc.metadata = {
         filePath,
-        language: "typescript",
+        language: languageName,
         startLine,
       } satisfies CodeChunkMetadata;
       allDocs.push(doc);
     }
   }
 
-  console.log(`Generated ${allDocs.length} chunk(s) from ${tsFiles.length} file(s).\n`);
+  console.log(`Generated ${allDocs.length} chunk(s) from ${files.length} file(s).\n`);
 
   console.log(`3) Connecting to Pinecone and clearing namespace "${namespace}"...`);
   const { pineconeIndex, embeddings } = getPineconeContext();

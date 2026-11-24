@@ -3,6 +3,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Pinecone, type Index } from "@pinecone-database/pinecone";
 import { Embeddings } from "@langchain/core/embeddings";
+import {
+  RecursiveCharacterTextSplitter,
+  type SupportedTextSplitterLanguage,
+} from "@langchain/textsplitters";
 import { ChatGroq } from "@langchain/groq";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { StringOutputParser } from "@langchain/core/output_parsers";
@@ -19,6 +23,123 @@ export type RagPromptInput = {
   context: string;
   question: string;
 };
+
+export const SUPPORTED_EXTENSIONS = new Set([
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".py",
+  ".cpp",
+  ".cc",
+  ".h",
+  ".hpp",
+  ".java",
+  ".go",
+  ".md",
+  ".json",
+]);
+
+export const IGNORED_DIRECTORIES = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  "__pycache__",
+]);
+
+export const IGNORED_LOCKFILES = new Set([
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+]);
+
+export function isIgnoredFile(fileName: string): boolean {
+  if (IGNORED_LOCKFILES.has(fileName)) return true;
+  if (fileName.startsWith(".env") || fileName.endsWith(".env") || fileName.includes(".env.")) {
+    return true;
+  }
+  return false;
+}
+
+export function getCodebaseFiles(dir: string, fileList: string[] = []): string[] {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (!IGNORED_DIRECTORIES.has(entry.name)) {
+        getCodebaseFiles(fullPath, fileList);
+      }
+    } else if (entry.isFile()) {
+      if (isIgnoredFile(entry.name)) {
+        continue;
+      }
+      const ext = path.extname(entry.name).toLowerCase();
+      if (SUPPORTED_EXTENSIONS.has(ext)) {
+        fileList.push(fullPath);
+      }
+    }
+  }
+  return fileList;
+}
+
+export function getLanguageForExtension(ext: string): {
+  preset: SupportedTextSplitterLanguage | null;
+  languageName: string;
+} {
+  switch (ext.toLowerCase()) {
+    case ".ts":
+    case ".tsx":
+    case ".js":
+    case ".jsx":
+      return { preset: "js", languageName: ext.slice(1) };
+    case ".py":
+      return { preset: "python", languageName: "python" };
+    case ".cpp":
+    case ".cc":
+    case ".h":
+    case ".hpp":
+      return { preset: "cpp", languageName: "cpp" };
+    case ".java":
+      return { preset: "java", languageName: "java" };
+    case ".go":
+      return { preset: "go", languageName: "go" };
+    case ".md":
+      return { preset: "markdown", languageName: "markdown" };
+    case ".json":
+      return { preset: null, languageName: "json" };
+    default:
+      return { preset: null, languageName: "text" };
+  }
+}
+
+const splitterCache = new Map<string, RecursiveCharacterTextSplitter>();
+
+export function getSplitterForExtension(
+  ext: string,
+  chunkSize = 500,
+  chunkOverlap = 50
+): RecursiveCharacterTextSplitter {
+  const { preset } = getLanguageForExtension(ext);
+  const cacheKey = `${preset ?? "standard"}-${chunkSize}-${chunkOverlap}`;
+  let splitter = splitterCache.get(cacheKey);
+  if (!splitter) {
+    if (preset) {
+      splitter = RecursiveCharacterTextSplitter.fromLanguage(preset, {
+        chunkSize,
+        chunkOverlap,
+      });
+    } else {
+      splitter = new RecursiveCharacterTextSplitter({
+        chunkSize,
+        chunkOverlap,
+      });
+    }
+    splitterCache.set(cacheKey, splitter);
+  }
+  return splitter;
+}
 
 export const GROUNDED_SYSTEM_PROMPT = `You are a senior source-code analyst answering a developer's question.
 
@@ -134,21 +255,6 @@ export async function clearNamespace(pineconeIndex: Index, namespace: string): P
       throw err;
     }
   }
-}
-
-export function getTypeScriptFiles(dir: string, fileList: string[] = []): string[] {
-  const files = fs.readdirSync(dir);
-  for (const file of files) {
-    const filePath = path.join(dir, file);
-    if (fs.statSync(filePath).isDirectory()) {
-      if (!filePath.includes("node_modules") && !filePath.includes(".git")) {
-        getTypeScriptFiles(filePath, fileList);
-      }
-    } else if (filePath.endsWith(".ts") || filePath.endsWith(".tsx")) {
-      fileList.push(filePath);
-    }
-  }
-  return fileList;
 }
 
 export function filePathFromDoc(doc: DocumentInterface): string {
