@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   FolderGit2,
+  GitBranch,
   RefreshCw,
   Send,
   Trash2,
@@ -17,6 +18,7 @@ import {
   AlertCircle,
   CheckCircle2,
   FolderPlus,
+  X,
 } from "lucide-react";
 
 type ProjectInfo = {
@@ -38,6 +40,20 @@ type Message = {
   sources?: CitedSource[];
 };
 
+function isGitHubUrlInput(value: string): boolean {
+  return /^https:\/\/github\.com\/\S+$/i.test(value.trim());
+}
+
+function extractOwnerRepo(repoUrl: string): string {
+  const match = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(
+    repoUrl.trim()
+  );
+  if (match) {
+    return `${match[1]}/${match[2]}`;
+  }
+  return repoUrl.trim();
+}
+
 export default function CodeawareChatPage() {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [selectedProject, setSelectedProject] = useState<string>("codeaware");
@@ -49,7 +65,15 @@ export default function CodeawareChatPage() {
   const [isAsking, setIsAsking] = useState<boolean>(false);
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
 
-  // Indexing form state
+  // Start-of-chat GitHub repo indexing state
+  const [githubUrl, setGithubUrl] = useState<string>("");
+  const [isGithubIndexing, setIsGithubIndexing] = useState<boolean>(false);
+  const [githubStatus, setGithubStatus] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
+
+  // Sidebar Local Folder Indexing form state
   const [indexDir, setIndexDir] = useState<string>(".");
   const [indexProject, setIndexProject] = useState<string>("");
   const [isIndexing, setIsIndexing] = useState<boolean>(false);
@@ -61,19 +85,38 @@ export default function CodeawareChatPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // Load project namespaces on mount
-  const fetchProjects = async () => {
+  const fetchProjects = async (
+    preferredProject?: string,
+    fallbackVectorCount?: number
+  ) => {
     setLoadingProjects(true);
     try {
       const res = await fetch("/api/projects");
       const data = await res.json();
       if (data.success && Array.isArray(data.projects)) {
-        setProjects(data.projects);
-        if (data.projects.length > 0) {
-          const names = data.projects.map((p: ProjectInfo) => p.name);
-          if (!names.includes(selectedProject)) {
-            setSelectedProject(names.includes("codeaware") ? "codeaware" : names[0]);
-          }
+        const fetchedProjects: ProjectInfo[] = [...data.projects];
+
+        if (
+          preferredProject &&
+          !fetchedProjects.some((p) => p.name === preferredProject)
+        ) {
+          fetchedProjects.push({
+            name: preferredProject,
+            vectorCount: fallbackVectorCount ?? 0,
+          });
+          fetchedProjects.sort((a, b) => a.name.localeCompare(b.name));
+        }
+
+        setProjects(fetchedProjects);
+
+        if (preferredProject) {
+          setSelectedProject(preferredProject);
+        } else if (fetchedProjects.length > 0) {
+          setSelectedProject((current) => {
+            const names = fetchedProjects.map((p) => p.name);
+            if (names.includes(current)) return current;
+            return names.includes("codeaware") ? "codeaware" : names[0];
+          });
         }
       }
     } catch (err: unknown) {
@@ -84,7 +127,7 @@ export default function CodeawareChatPage() {
   };
 
   useEffect(() => {
-    fetchProjects();
+    void fetchProjects();
   }, []);
 
   useEffect(() => {
@@ -101,12 +144,77 @@ export default function CodeawareChatPage() {
   const handleClearChat = () => {
     setMessages([]);
     setExpandedSources({});
+    setGithubStatus(null);
+  };
+
+  const handleGithubIndex = async (urlOverride?: string) => {
+    const targetUrl = (urlOverride ?? githubUrl).trim();
+    if (!targetUrl || isGithubIndexing) return;
+
+    setIsGithubIndexing(true);
+    setGithubStatus(null);
+
+    try {
+      const res = await fetch("/api/index-github", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoUrl: targetUrl }),
+      });
+
+      const data = await res.json();
+      if (data.success) {
+        const repoDisplay = extractOwnerRepo(data.repoUrl || targetUrl);
+        setSelectedProject(data.namespace);
+        await fetchProjects(data.namespace, data.chunksIndexed);
+        setGithubStatus({
+          type: "success",
+          message: `Indexed ${data.filesIndexed} files / ${data.chunksIndexed} chunks from ${repoDisplay} — ask me anything!`,
+        });
+        setGithubUrl("");
+      } else {
+        setGithubStatus({
+          type: "error",
+          message: data.error || "Failed to clone and index repository.",
+        });
+      }
+    } catch (err: unknown) {
+      setGithubStatus({
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setIsGithubIndexing(false);
+      setTimeout(() => textareaRef.current?.focus(), 50);
+    }
+  };
+
+  const handleGithubFormSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await handleGithubIndex();
+  };
+
+  const handleChatPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (messages.length !== 0 || isAsking || isGithubIndexing) return;
+    const pasted = e.clipboardData.getData("text").trim();
+    if (isGitHubUrlInput(pasted) && inputQuestion.trim() === "") {
+      e.preventDefault();
+      setGithubUrl(pasted);
+      void handleGithubIndex(pasted);
+    }
   };
 
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const q = inputQuestion.trim();
-    if (!q || isAsking) return;
+    if (!q || isAsking || isGithubIndexing) return;
+
+    // If starting a fresh chat with a GitHub repo URL, index it automatically
+    if (messages.length === 0 && isGitHubUrlInput(q)) {
+      setInputQuestion("");
+      setGithubUrl(q);
+      await handleGithubIndex(q);
+      return;
+    }
 
     const userMsg: Message = {
       id: `user-${Date.now()}`,
@@ -119,7 +227,6 @@ export default function CodeawareChatPage() {
     setIsAsking(true);
 
     try {
-      // Build history of previous turns (excluding current user message)
       const historyPayload = messages.map((m) => ({
         role: m.role,
         content: m.content,
@@ -169,7 +276,7 @@ export default function CodeawareChatPage() {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      handleSend();
+      void handleSend();
     }
   };
 
@@ -199,7 +306,7 @@ export default function CodeawareChatPage() {
           message: `Indexed ${data.filesIndexed} file(s) and ${data.chunksIndexed} chunk(s) into "${proj}"!`,
         });
         setSelectedProject(proj);
-        fetchProjects();
+        await fetchProjects(proj, data.chunksIndexed);
       } else {
         setIndexStatus({
           type: "error",
@@ -233,7 +340,7 @@ export default function CodeawareChatPage() {
               </div>
             </div>
             <button
-              onClick={fetchProjects}
+              onClick={() => void fetchProjects()}
               title="Refresh project namespaces"
               className="p-1.5 rounded-md hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 transition"
             >
@@ -360,7 +467,7 @@ export default function CodeawareChatPage() {
 
           <button
             onClick={handleClearChat}
-            disabled={messages.length === 0}
+            disabled={messages.length === 0 && !githubStatus}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900 border border-zinc-800 disabled:opacity-30 transition"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -370,33 +477,110 @@ export default function CodeawareChatPage() {
 
         {/* Scrollable Message List */}
         <div className="flex-1 overflow-y-auto px-6 py-6 space-y-6">
+          {/* Confirmation or Error Banner from GitHub Indexing */}
+          {githubStatus && (
+            <div
+              className={`max-w-3xl mx-auto p-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                githubStatus.type === "success"
+                  ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                  : "bg-rose-500/10 border-rose-500/30 text-rose-300"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {githubStatus.type === "success" ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                )}
+                <span className="font-medium">{githubStatus.message}</span>
+              </div>
+              <button
+                onClick={() => setGithubStatus(null)}
+                aria-label="Dismiss status"
+                className="p-1 rounded hover:bg-zinc-800/60 text-zinc-400 hover:text-zinc-200 transition"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {messages.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto my-auto text-zinc-400">
+            <div className="h-full flex flex-col items-center justify-center text-center max-w-lg mx-auto my-auto text-zinc-400">
               <div className="p-3 rounded-2xl bg-zinc-900 border border-zinc-800 mb-4 text-emerald-400">
                 <Sparkles className="w-8 h-8" />
               </div>
               <h2 className="text-base font-semibold text-zinc-200 mb-1">
                 Ask anything about your codebase
               </h2>
-              <p className="text-xs text-zinc-500 mb-6">
+              <p className="text-xs text-zinc-500 mb-5">
                 Connected to namespace <code className="text-zinc-300 font-mono">{selectedProject}</code>.
                 All claims are strictly grounded in retrieved source code lines.
               </p>
+
+              {/* GitHub Repo Starter Card */}
+              <div className="w-full mb-6 p-4 rounded-xl bg-zinc-900/70 border border-zinc-800 text-left">
+                <div className="flex items-center gap-2 mb-1.5">
+                  <GitBranch className="w-4 h-4 text-emerald-400" />
+                  <h3 className="text-xs font-semibold text-zinc-200">
+                    Load a Public GitHub Repository
+                  </h3>
+                </div>
+                <p className="text-[11px] text-zinc-500 mb-3">
+                  Paste a public GitHub URL below (or directly into the chat input) to clone, index, and start asking questions immediately.
+                </p>
+
+                <form onSubmit={handleGithubFormSubmit} className="flex gap-2">
+                  <input
+                    type="url"
+                    value={githubUrl}
+                    onChange={(e) => setGithubUrl(e.target.value)}
+                    placeholder="https://github.com/owner/repo"
+                    disabled={isGithubIndexing}
+                    className="flex-1 px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-lg text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-500/50 disabled:opacity-50"
+                    required
+                  />
+                  <button
+                    type="submit"
+                    disabled={isGithubIndexing || !githubUrl.trim()}
+                    className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-medium text-xs flex items-center gap-1.5 transition shrink-0"
+                  >
+                    {isGithubIndexing ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        Loading...
+                      </>
+                    ) : (
+                      "Load Repository"
+                    )}
+                  </button>
+                </form>
+
+                {isGithubIndexing && (
+                  <div className="mt-3 flex items-center gap-2 text-xs text-emerald-400">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Cloning &amp; indexing repository...</span>
+                  </div>
+                )}
+              </div>
+
               <div className="w-full space-y-2 text-left">
                 <p className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">
                   Sample Prompts:
                 </p>
                 {[
+                  "What does this project do and how is it structured?",
                   "What npm scripts are available in this project?",
                   "How does indexing prevent duplicate vectors?",
-                  "Where is the JWT token generated for user authentication?",
                 ].map((sample) => (
                   <button
                     key={sample}
-                    onClick={() => setInputQuestion(sample)}
+                    onClick={() => {
+                      setInputQuestion(sample);
+                      textareaRef.current?.focus();
+                    }}
                     className="w-full text-xs p-2.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 hover:bg-zinc-900 hover:border-zinc-700 text-zinc-300 transition text-left"
                   >
-                    "{sample}"
+                    &ldquo;{sample}&rdquo;
                   </button>
                 ))}
               </div>
@@ -426,7 +610,7 @@ export default function CodeawareChatPage() {
                     <div className="mb-2 text-[11px] text-zinc-400 bg-zinc-950/60 px-2 py-1 rounded border border-zinc-800 inline-flex items-center gap-1.5">
                       <Search className="w-3 h-3 text-emerald-400" />
                       <span>
-                        Rewritten search: <strong className="text-zinc-300">"{msg.rewrittenQuery}"</strong>
+                        Rewritten search: <strong className="text-zinc-300">&ldquo;{msg.rewrittenQuery}&rdquo;</strong>
                       </span>
                     </div>
                   )}
@@ -488,7 +672,7 @@ export default function CodeawareChatPage() {
               <span className="text-[11px] font-semibold text-zinc-500 mb-1 px-1">Codeaware AI</span>
               <div className="bg-zinc-900 border border-zinc-800 rounded-xl rounded-bl-none px-4 py-3 flex items-center gap-2 text-zinc-400 text-xs">
                 <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-400" />
-                <span>Searching codebase & generating grounded answer...</span>
+                <span>Searching codebase &amp; generating grounded answer...</span>
               </div>
             </div>
           )}
@@ -504,14 +688,19 @@ export default function CodeawareChatPage() {
               rows={1}
               value={inputQuestion}
               onChange={(e) => setInputQuestion(e.target.value)}
+              onPaste={handleChatPaste}
               onKeyDown={handleKeyDown}
-              placeholder={`Ask a question about ${selectedProject}... (Enter to send, Shift+Enter for newline)`}
-              disabled={isAsking}
+              placeholder={
+                messages.length === 0
+                  ? `Ask a question about ${selectedProject} or paste a https://github.com/owner/repo URL...`
+                  : `Ask a question about ${selectedProject}... (Enter to send, Shift+Enter for newline)`
+              }
+              disabled={isAsking || isGithubIndexing}
               className="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-emerald-500/50 resize-none max-h-32 disabled:opacity-50"
             />
             <button
               type="submit"
-              disabled={isAsking || !inputQuestion.trim()}
+              disabled={isAsking || isGithubIndexing || !inputQuestion.trim()}
               className="px-4 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-30 text-white rounded-xl font-medium text-xs flex items-center justify-center transition shrink-0"
             >
               <Send className="w-4 h-4" />

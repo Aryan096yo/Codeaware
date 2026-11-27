@@ -1,6 +1,9 @@
 import "dotenv/config";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { Pinecone, type Index } from "@pinecone-database/pinecone";
 import { Embeddings } from "@langchain/core/embeddings";
 import { PineconeStore } from "@langchain/pinecone";
@@ -344,8 +347,9 @@ export async function indexCodebaseDirectory({
 
     for (const doc of rawDocs) {
       const startLine = calculateStartLine(doc.pageContent, rawCode);
+      const relativeFilePath = path.relative(resolvedPath, filePath).split(path.sep).join("/");
       doc.metadata = {
-        filePath,
+        filePath: relativeFilePath || path.basename(filePath),
         language: languageName,
         startLine,
       } satisfies CodeChunkMetadata;
@@ -367,6 +371,166 @@ export async function indexCodebaseDirectory({
     chunksIndexed: allDocs.length,
     namespace,
   };
+}
+
+const execFileAsync = promisify(execFile);
+
+export class GitHubRepoError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = "GitHubRepoError";
+    this.statusCode = statusCode;
+  }
+}
+
+export type GitHubIndexingResult = IndexingResult & {
+  repoUrl: string;
+};
+
+const GITHUB_REPO_URL_REGEX =
+  /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9_-]{0,38})\/([A-Za-z0-9][A-Za-z0-9._-]{0,99}?)(?:\.git)?\/?$/i;
+
+export function sanitizeNamespace(name: string): string {
+  const sanitized = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "");
+  if (!sanitized) {
+    throw new GitHubRepoError("Derived namespace is empty.", 400);
+  }
+  return sanitized;
+}
+
+export function parseGitHubRepoUrl(rawUrl: string): {
+  owner: string;
+  repo: string;
+  repoUrl: string;
+  defaultNamespace: string;
+} {
+  const trimmed = rawUrl.trim();
+  const match = GITHUB_REPO_URL_REGEX.exec(trimmed);
+  if (!match) {
+    throw new GitHubRepoError(
+      "Invalid GitHub URL. Expected format: https://github.com/<owner>/<repo>",
+      400
+    );
+  }
+
+  const owner = match[1];
+  const repo = match[2];
+
+  if (repo === "." || repo === ".." || repo.includes("..") || owner.includes("..")) {
+    throw new GitHubRepoError("Invalid GitHub repository owner or name.", 400);
+  }
+
+  const repoUrl = `https://github.com/${owner}/${repo}`;
+  const defaultNamespace = sanitizeNamespace(`${owner}-${repo}`);
+
+  return {
+    owner,
+    repo,
+    repoUrl,
+    defaultNamespace,
+  };
+}
+
+export async function indexGitHubRepo({
+  repoUrl,
+  namespace,
+}: {
+  repoUrl: string;
+  namespace?: string;
+}): Promise<GitHubIndexingResult> {
+  if (!repoUrl || typeof repoUrl !== "string") {
+    throw new GitHubRepoError("GitHub repository URL is required.", 400);
+  }
+
+  const parsed = parseGitHubRepoUrl(repoUrl);
+  const targetNamespace =
+    namespace && namespace.trim().length > 0
+      ? namespace.trim()
+      : parsed.defaultNamespace;
+
+  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "codeaware-"));
+
+  try {
+    try {
+      await execFileAsync(
+        "git",
+        ["clone", "--depth", "1", "--single-branch", "--", parsed.repoUrl, tempDir],
+        {
+          timeout: 60_000,
+          maxBuffer: 10 * 1024 * 1024,
+          env: {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: "0",
+            GCM_INTERACTIVE: "never",
+          },
+        }
+      );
+    } catch (err: unknown) {
+      const execErr = err as {
+        killed?: boolean;
+        code?: string | number;
+        stderr?: string;
+        message?: string;
+      };
+      const stderr = (execErr.stderr || execErr.message || "").trim();
+
+      if (execErr.killed || execErr.code === "ETIMEDOUT") {
+        throw new GitHubRepoError(
+          `Timed out while cloning ${parsed.repoUrl}. Please try a smaller public repository.`,
+          504
+        );
+      }
+      if (execErr.code === "ENOENT") {
+        throw new GitHubRepoError(
+          "Git CLI is not installed or not available in PATH on this server.",
+          500
+        );
+      }
+      if (
+        /Repository not found|Authentication failed|could not read Username|terminal prompts disabled|not found/i.test(
+          stderr
+        )
+      ) {
+        throw new GitHubRepoError(
+          `Could not clone ${parsed.repoUrl}. The repository was not found or is private/unreachable.`,
+          404
+        );
+      }
+      if (/Could not resolve host|unable to access/i.test(stderr)) {
+        throw new GitHubRepoError(
+          `Unable to reach GitHub while cloning ${parsed.repoUrl}: ${stderr}`,
+          502
+        );
+      }
+      throw new GitHubRepoError(
+        `Git clone failed for ${parsed.repoUrl}${stderr ? `: ${stderr}` : "."}`,
+        422
+      );
+    }
+
+    const indexResult = await indexCodebaseDirectory({
+      targetDir: tempDir,
+      namespace: targetNamespace,
+    });
+
+    return {
+      ...indexResult,
+      repoUrl: parsed.repoUrl,
+    };
+  } finally {
+    await fs.promises.rm(tempDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+    });
+  }
 }
 
 export function filePathFromDoc(doc: DocumentInterface): string {
