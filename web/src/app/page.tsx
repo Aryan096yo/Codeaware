@@ -54,6 +54,10 @@ function extractOwnerRepo(repoUrl: string): string {
   return repoUrl.trim();
 }
 
+const isLocalIndexingEnabled =
+  process.env.NODE_ENV !== "production" ||
+  process.env.NEXT_PUBLIC_ENABLE_LOCAL_INDEX === "true";
+
 export default function CodeawareChatPage() {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [selectedProject, setSelectedProject] = useState<string>("codeaware");
@@ -378,74 +382,114 @@ export default function CodeawareChatPage() {
             </div>
           </div>
 
-          {/* Index Local Folder Form */}
-          <div className="p-4 flex-1">
-            <div className="flex items-center gap-1.5 mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              <FolderPlus className="w-3.5 h-3.5" />
-              Index Local Folder
+          {/* Indexing Form: Local Folder (dev) or GitHub Repo Quick Loader (production) */}
+          {isLocalIndexingEnabled ? (
+            <div className="p-4 flex-1">
+              <div className="flex items-center gap-1.5 mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                <FolderPlus className="w-3.5 h-3.5" />
+                Index Local Folder
+              </div>
+              <form onSubmit={handleIndexSubmit} className="space-y-3">
+                <div>
+                  <label className="text-[11px] text-zinc-400 block mb-1">Directory Path</label>
+                  <input
+                    type="text"
+                    value={indexDir}
+                    onChange={(e) => setIndexDir(e.target.value)}
+                    placeholder="e.g. . or ./sample or ./src"
+                    className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-md text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-500/50"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-zinc-400 block mb-1">Target Project Namespace</label>
+                  <input
+                    type="text"
+                    value={indexProject}
+                    onChange={(e) => setIndexProject(e.target.value)}
+                    placeholder={`Current: ${selectedProject}`}
+                    className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-md text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-500/50"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isIndexing}
+                  className="w-full py-2 px-3 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium text-xs flex items-center justify-center gap-2 transition"
+                >
+                  {isIndexing ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      Indexing Codebase...
+                    </>
+                  ) : (
+                    <>
+                      <FolderGit2 className="w-3.5 h-3.5" />
+                      Start Indexing
+                    </>
+                  )}
+                </button>
+
+                {indexStatus && (
+                  <div
+                    className={`p-2.5 rounded-md text-xs border ${
+                      indexStatus.type === "success"
+                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                        : indexStatus.type === "error"
+                        ? "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                        : "bg-blue-500/10 border-blue-500/30 text-blue-300"
+                    }`}
+                  >
+                    <div className="flex items-start gap-1.5">
+                      {indexStatus.type === "success" && <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />}
+                      {indexStatus.type === "error" && <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />}
+                      {indexStatus.type === "info" && <RefreshCw className="w-4 h-4 shrink-0 mt-0.5 animate-spin" />}
+                      <span className="leading-snug">{indexStatus.message}</span>
+                    </div>
+                  </div>
+                )}
+              </form>
             </div>
-            <form onSubmit={handleIndexSubmit} className="space-y-3">
-              <div>
-                <label className="text-[11px] text-zinc-400 block mb-1">Directory Path</label>
+          ) : (
+            <div className="p-4 flex-1">
+              <div className="flex items-center gap-1.5 mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                <GitBranch className="w-3.5 h-3.5" />
+                Load GitHub Repo
+              </div>
+              <p className="text-[11px] text-zinc-500 mb-3 leading-relaxed">
+                Index any public GitHub repository (up to 250 source files) into a dedicated project namespace.
+              </p>
+              <form onSubmit={handleGithubFormSubmit} className="space-y-2.5">
                 <input
-                  type="text"
-                  value={indexDir}
-                  onChange={(e) => setIndexDir(e.target.value)}
-                  placeholder="e.g. . or ./sample or ./src"
-                  className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-md text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-500/50"
+                  type="url"
+                  value={githubUrl}
+                  onChange={(e) => setGithubUrl(e.target.value)}
+                  placeholder="https://github.com/owner/repo"
+                  disabled={isGithubIndexing}
+                  className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-md text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-500/50 disabled:opacity-50"
                   required
                 />
-              </div>
-
-              <div>
-                <label className="text-[11px] text-zinc-400 block mb-1">Target Project Namespace</label>
-                <input
-                  type="text"
-                  value={indexProject}
-                  onChange={(e) => setIndexProject(e.target.value)}
-                  placeholder={`Current: ${selectedProject}`}
-                  className="w-full px-2.5 py-1.5 bg-zinc-950 border border-zinc-800 rounded-md text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-500/50"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={isIndexing}
-                className="w-full py-2 px-3 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium text-xs flex items-center justify-center gap-2 transition"
-              >
-                {isIndexing ? (
-                  <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    Indexing Codebase...
-                  </>
-                ) : (
-                  <>
-                    <FolderGit2 className="w-3.5 h-3.5" />
-                    Start Indexing
-                  </>
-                )}
-              </button>
-
-              {indexStatus && (
-                <div
-                  className={`p-2.5 rounded-md text-xs border ${
-                    indexStatus.type === "success"
-                      ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
-                      : indexStatus.type === "error"
-                      ? "bg-rose-500/10 border-rose-500/30 text-rose-300"
-                      : "bg-blue-500/10 border-blue-500/30 text-blue-300"
-                  }`}
+                <button
+                  type="submit"
+                  disabled={isGithubIndexing || !githubUrl.trim()}
+                  className="w-full py-2 px-3 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium text-xs flex items-center justify-center gap-2 transition"
                 >
-                  <div className="flex items-start gap-1.5">
-                    {indexStatus.type === "success" && <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />}
-                    {indexStatus.type === "error" && <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />}
-                    {indexStatus.type === "info" && <RefreshCw className="w-4 h-4 shrink-0 mt-0.5 animate-spin" />}
-                    <span className="leading-snug">{indexStatus.message}</span>
-                  </div>
-                </div>
-              )}
-            </form>
-          </div>
+                  {isGithubIndexing ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      Indexing Repo...
+                    </>
+                  ) : (
+                    <>
+                      <GitBranch className="w-3.5 h-3.5" />
+                      Load Repository
+                    </>
+                  )}
+                </button>
+              </form>
+            </div>
+          )}
         </div>
 
         {/* Footer info */}
@@ -526,7 +570,7 @@ export default function CodeawareChatPage() {
                   </h3>
                 </div>
                 <p className="text-[11px] text-zinc-500 mb-3">
-                  Paste a public GitHub URL below (or directly into the chat input) to clone, index, and start asking questions immediately.
+                  Paste a public GitHub URL below (or directly into the chat input) to fetch, index, and start asking questions immediately.
                 </p>
 
                 <form onSubmit={handleGithubFormSubmit} className="flex gap-2">

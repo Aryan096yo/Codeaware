@@ -17,8 +17,14 @@
         "name": "next"
       }
     ],
+    "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@pinecone-database/*": ["./node_modules/@pinecone-database/*"],
+      "@langchain/*": ["./node_modules/@langchain/*"],
+      "dotenv/*": ["./node_modules/dotenv/*"],
+      "dotenv": ["./node_modules/dotenv"],
+      "fflate": ["./node_modules/fflate"]
     }
   },
   "include": [

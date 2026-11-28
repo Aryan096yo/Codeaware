@@ -13,6 +13,8 @@ const nextConfig = {
       "@langchain/groq",
       "@langchain/textsplitters",
       "@langchain/community",
+      "dotenv",
+      "fflate",
     ],
   },
   webpack: (config) => {

@@ -1,9 +1,7 @@
 import "dotenv/config";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { unzipSync, strFromU8 } from "fflate";
 import { Pinecone, type Index } from "@pinecone-database/pinecone";
 import { Embeddings } from "@langchain/core/embeddings";
 import { PineconeStore } from "@langchain/pinecone";
@@ -315,19 +313,22 @@ export type IndexingResult = {
   namespace: string;
 };
 
-export async function indexCodebaseDirectory({
-  targetDir,
+export type SourceFileEntry = {
+  filePath: string;
+  content: string;
+};
+
+export const MAX_GITHUB_FILES = 250;
+const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
+const MAX_FILE_BYTES = 512 * 1024;
+
+export async function indexCodeFiles({
+  files,
   namespace = "default",
 }: {
-  targetDir: string;
+  files: SourceFileEntry[];
   namespace?: string;
 }): Promise<IndexingResult> {
-  const resolvedPath = path.resolve(targetDir);
-  if (!fs.existsSync(resolvedPath)) {
-    throw new Error(`Target directory does not exist: "${targetDir}". Please provide a valid path.`);
-  }
-
-  const files = getCodebaseFiles(resolvedPath);
   if (files.length === 0) {
     return {
       filesIndexed: 0,
@@ -337,19 +338,17 @@ export async function indexCodebaseDirectory({
   }
 
   const allDocs: DocumentInterface[] = [];
-  for (const filePath of files) {
-    const rawCode = fs.readFileSync(filePath, "utf-8");
+  for (const { filePath, content } of files) {
     const ext = path.extname(filePath).toLowerCase();
     const { languageName } = getLanguageForExtension(ext);
     const splitter = getSplitterForExtension(ext);
 
-    const rawDocs = await splitter.createDocuments([rawCode]);
+    const rawDocs = await splitter.createDocuments([content]);
 
     for (const doc of rawDocs) {
-      const startLine = calculateStartLine(doc.pageContent, rawCode);
-      const relativeFilePath = path.relative(resolvedPath, filePath).split(path.sep).join("/");
+      const startLine = calculateStartLine(doc.pageContent, content);
       doc.metadata = {
-        filePath: relativeFilePath || path.basename(filePath),
+        filePath,
         language: languageName,
         startLine,
       } satisfies CodeChunkMetadata;
@@ -373,7 +372,29 @@ export async function indexCodebaseDirectory({
   };
 }
 
-const execFileAsync = promisify(execFile);
+export async function indexCodebaseDirectory({
+  targetDir,
+  namespace = "default",
+}: {
+  targetDir: string;
+  namespace?: string;
+}): Promise<IndexingResult> {
+  const resolvedPath = path.resolve(targetDir);
+  if (!fs.existsSync(resolvedPath)) {
+    throw new Error(`Target directory does not exist: "${targetDir}". Please provide a valid path.`);
+  }
+
+  const diskFiles = getCodebaseFiles(resolvedPath);
+  const files: SourceFileEntry[] = diskFiles.map((filePath) => {
+    const relativeFilePath = path.relative(resolvedPath, filePath).split(path.sep).join("/");
+    return {
+      filePath: relativeFilePath || path.basename(filePath),
+      content: fs.readFileSync(filePath, "utf-8"),
+    };
+  });
+
+  return indexCodeFiles({ files, namespace });
+}
 
 export class GitHubRepoError extends Error {
   statusCode: number;
@@ -438,6 +459,31 @@ export function parseGitHubRepoUrl(rawUrl: string): {
   };
 }
 
+function stripZipRootFolder(entryName: string): string {
+  const normalized = entryName.replace(/\\/g, "/");
+  const firstSlash = normalized.indexOf("/");
+  if (firstSlash === -1) return "";
+  return normalized.slice(firstSlash + 1);
+}
+
+function isSupportedRepoPath(relPath: string): boolean {
+  if (!relPath || relPath.endsWith("/")) return false;
+  const segments = relPath.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (IGNORED_DIRECTORIES.has(segments[i])) {
+      return false;
+    }
+  }
+
+  const fileName = segments[segments.length - 1];
+  if (isIgnoredFile(fileName)) return false;
+
+  const ext = path.extname(fileName).toLowerCase();
+  return SUPPORTED_EXTENSIONS.has(ext);
+}
+
 export async function indexGitHubRepo({
   repoUrl,
   namespace,
@@ -455,82 +501,118 @@ export async function indexGitHubRepo({
       ? namespace.trim()
       : parsed.defaultNamespace;
 
-  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "codeaware-"));
+  const zipballUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/zipball`;
 
+  let response: Response;
   try {
-    try {
-      await execFileAsync(
-        "git",
-        ["clone", "--depth", "1", "--single-branch", "--", parsed.repoUrl, tempDir],
-        {
-          timeout: 60_000,
-          maxBuffer: 10 * 1024 * 1024,
-          env: {
-            ...process.env,
-            GIT_TERMINAL_PROMPT: "0",
-            GCM_INTERACTIVE: "never",
-          },
-        }
-      );
-    } catch (err: unknown) {
-      const execErr = err as {
-        killed?: boolean;
-        code?: string | number;
-        stderr?: string;
-        message?: string;
-      };
-      const stderr = (execErr.stderr || execErr.message || "").trim();
-
-      if (execErr.killed || execErr.code === "ETIMEDOUT") {
-        throw new GitHubRepoError(
-          `Timed out while cloning ${parsed.repoUrl}. Please try a smaller public repository.`,
-          504
-        );
-      }
-      if (execErr.code === "ENOENT") {
-        throw new GitHubRepoError(
-          "Git CLI is not installed or not available in PATH on this server.",
-          500
-        );
-      }
-      if (
-        /Repository not found|Authentication failed|could not read Username|terminal prompts disabled|not found/i.test(
-          stderr
-        )
-      ) {
-        throw new GitHubRepoError(
-          `Could not clone ${parsed.repoUrl}. The repository was not found or is private/unreachable.`,
-          404
-        );
-      }
-      if (/Could not resolve host|unable to access/i.test(stderr)) {
-        throw new GitHubRepoError(
-          `Unable to reach GitHub while cloning ${parsed.repoUrl}: ${stderr}`,
-          502
-        );
-      }
+    response = await fetch(zipballUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: AbortSignal.timeout(60_000),
+      headers: {
+        "User-Agent": "Codeaware-RAG-App",
+        Accept: "application/vnd.github+json",
+      },
+    });
+  } catch (err: unknown) {
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
       throw new GitHubRepoError(
-        `Git clone failed for ${parsed.repoUrl}${stderr ? `: ${stderr}` : "."}`,
-        422
+        `Timed out while downloading ${parsed.repoUrl} from GitHub.`,
+        504
       );
     }
-
-    const indexResult = await indexCodebaseDirectory({
-      targetDir: tempDir,
-      namespace: targetNamespace,
-    });
-
-    return {
-      ...indexResult,
-      repoUrl: parsed.repoUrl,
-    };
-  } finally {
-    await fs.promises.rm(tempDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 3,
-    });
+    throw new GitHubRepoError(
+      `Unable to reach GitHub while downloading ${parsed.repoUrl}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      502
+    );
   }
+
+  if (!response.ok) {
+    if (response.status === 404) {
+      throw new GitHubRepoError(
+        `Could not download ${parsed.repoUrl}. The repository was not found or is private/unreachable.`,
+        404
+      );
+    }
+    if (response.status === 403 || response.status === 429) {
+      const remaining = response.headers.get("x-ratelimit-remaining");
+      const detail =
+        remaining === "0"
+          ? "GitHub API rate limit exceeded. Please try again later."
+          : `GitHub API returned HTTP ${response.status}. The repository may be private or rate-limited.`;
+      throw new GitHubRepoError(detail, 429);
+    }
+    throw new GitHubRepoError(
+      `Failed to fetch repository archive from GitHub (HTTP ${response.status}).`,
+      response.status >= 500 ? 502 : 422
+    );
+  }
+
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader && Number(contentLengthHeader) > MAX_ARCHIVE_BYTES) {
+    throw new GitHubRepoError(
+      `Repository archive exceeds the ${Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024))} MB safety limit.`,
+      413
+    );
+  }
+
+  const archiveBuffer = new Uint8Array(await response.arrayBuffer());
+  if (archiveBuffer.byteLength > MAX_ARCHIVE_BYTES) {
+    throw new GitHubRepoError(
+      `Repository archive exceeds the ${Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024))} MB safety limit.`,
+      413
+    );
+  }
+
+  let acceptedCount = 0;
+  let extractedEntries: Record<string, Uint8Array>;
+  try {
+    extractedEntries = unzipSync(archiveBuffer, {
+      filter(file) {
+        if (acceptedCount >= MAX_GITHUB_FILES) {
+          return false;
+        }
+        if (file.originalSize > MAX_FILE_BYTES) {
+          return false;
+        }
+        const relPath = stripZipRootFolder(file.name);
+        if (!isSupportedRepoPath(relPath)) {
+          return false;
+        }
+        acceptedCount++;
+        return true;
+      },
+    });
+  } catch (err: unknown) {
+    throw new GitHubRepoError(
+      `Failed to extract repository archive: ${err instanceof Error ? err.message : String(err)}`,
+      422
+    );
+  }
+
+  const sourceFiles: SourceFileEntry[] = [];
+  for (const [entryName, bytes] of Object.entries(extractedEntries)) {
+    const relPath = stripZipRootFolder(entryName);
+    if (!isSupportedRepoPath(relPath)) continue;
+    if (bytes.includes(0)) continue;
+    sourceFiles.push({
+      filePath: relPath,
+      content: strFromU8(bytes),
+    });
+    if (sourceFiles.length >= MAX_GITHUB_FILES) break;
+  }
+
+  const indexResult = await indexCodeFiles({
+    files: sourceFiles,
+    namespace: targetNamespace,
+  });
+
+  return {
+    ...indexResult,
+    repoUrl: parsed.repoUrl,
+  };
 }
 
 export function filePathFromDoc(doc: DocumentInterface): string {

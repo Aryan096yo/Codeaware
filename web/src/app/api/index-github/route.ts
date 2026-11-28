@@ -1,5 +1,6 @@
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 import { NextResponse } from "next/server";
 import { GitHubRepoError, indexGitHubRepo } from "@/lib/server-rag";
